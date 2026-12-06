@@ -3,15 +3,18 @@
 """
 
 from pathlib import Path
+import sys
 from typing import Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+APP_ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=(Path(__file__).resolve().with_name(".env"), ".env"),
+        env_file=(APP_ROOT / ".env",),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -69,7 +72,7 @@ class Settings(BaseSettings):
     log_file: Path = Path("logs/neuraltextstego.log")
 
     # --- Пути ---
-    project_root: Path = Path(__file__).resolve().parent
+    project_root: Path = APP_ROOT
     data_dir: Path = project_root / "data"
     experiments_dir: Path = project_root / "experiments" / "results"
 
