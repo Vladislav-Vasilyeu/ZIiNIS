@@ -22,6 +22,7 @@ async def test_distribution_keeps_prefix_in_raw_continuation():
     result = await provider.next_token_distribution("Prompt plus generated prefix")
     body = provider._client.post.call_args.kwargs["json"]
     assert body["raw"] is True
+    assert body["truncate"] is False and body["shift"] is False
     assert body["prompt"] == "Prompt plus generated prefix"
     assert len(result) == 2
     await provider.close()
@@ -101,6 +102,39 @@ async def test_unstabilized_text_retry_restores_context_setting():
     assert result.success and result.details["legacy_unstabilized_context"]
     assert states == [True, False] and method._provider.stabilize_context is True
     await method.close()
+
+
+@pytest.mark.asyncio
+async def test_empty_length_completion_retries_instead_of_claiming_unsupported():
+    provider = OllamaLogitsProvider()
+    provider.raw_continuation = True
+    provider.stabilize_context = True
+    provider._client = AsyncMock()
+    seeds = []
+    async def response(path, *, json):
+        seed = json["options"]["seed"]
+        seeds.append(seed)
+        if seed == 0:
+            return httpx.Response(200, json={"response": "", "done_reason": "length", "eval_count": 1, "logprobs": []})
+        return httpx.Response(200, json={"logprobs": [{"top_logprobs": [
+            {"token": " a", "logprob": -1}, {"token": " b", "logprob": -2}]}]})
+    provider._client.post.side_effect = response
+    result = await provider.next_token_distribution("Prompt")
+    assert len(result) == 2 and seeds == [0, 0, 1, 1]
+    await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_context_limit_is_actionable_without_logprobs_upgrade_advice():
+    provider = OllamaLogitsProvider()
+    provider._client = AsyncMock()
+    provider._client.post.return_value = httpx.Response(400, json={
+        "error": "request (6001 tokens) exceeds the available context size (2048 tokens), try increasing it"})
+    with pytest.raises(RuntimeError, match="окно контекста") as error:
+        await provider.next_token_distribution("Long prompt")
+    assert "OLLAMA_NUM_CTX" in str(error.value) and "Обновите сервер" not in str(error.value)
+    assert provider._client.post.await_count == 1
+    await provider.close()
 
 
 @pytest.mark.asyncio

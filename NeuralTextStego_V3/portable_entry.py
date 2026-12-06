@@ -13,6 +13,8 @@ import time
 from config import settings
 from portable_runtime import PortableRuntime
 
+PORTABLE_VERSION = "1.1"
+
 
 async def self_test(root: Path):
     from methods.registry import create_method
@@ -20,19 +22,24 @@ async def self_test(root: Path):
     from utils.file_handlers import save_text, load_text
     runtime = PortableRuntime(root)
     rows = []
-    report = {"platform": platform.platform(), "python_embedded": platform.python_version(), "cases": rows}
+    report = {"portable_version": PORTABLE_VERSION, "platform": platform.platform(), "python_embedded": platform.python_version(), "cases": rows}
     try:
         settings.ollama_base_url = await runtime.start()
         report["server"] = settings.ollama_base_url
-        for kind in ("classic_whitespace", "classic_synonyms", "neural_rank", "neural_arithmetic", "neural_sampling"):
+        cases = [(kind, None) for kind in ("classic_whitespace", "classic_synonyms", "neural_rank", "neural_arithmetic", "neural_sampling")]
+        long_prompt = "Защита информации сегодня включает шифрование данных и скрытие факта передачи. " * 160
+        cases.append(("neural_rank", long_prompt))
+        for kind, explicit_prompt in cases:
             method = create_method(kind, logits_provider="ollama", model="qwen2.5:3b")
             started = time.perf_counter()
             try:
-                prompt = generate_cover_local("Hi", kind, seed=42) if kind.startswith("classic") else "Information can be stored in"
+                prompt = explicit_prompt or (generate_cover_local("Hi", kind, seed=42) if kind.startswith("classic") else "Information can be stored in")
                 emb = await method.embed(secret="Hi", cover_text=prompt, prompt=prompt, use_marker=False)
                 ext = await method.extract(stego_text=emb.text, prompt=prompt, use_marker=False) if emb.success else None
                 row = {"method": kind, "success": bool(ext and ext.success and ext.secret == "Hi"),
                        "seconds": round(time.perf_counter() - started, 2), "message": emb.message}
+                if explicit_prompt:
+                    row["scenario"] = "long_context_over_old_2048_limit"
                 if kind.startswith("classic") and emb.success:
                     row["formats"] = {}
                     for suffix in ("txt", "docx"):
@@ -63,7 +70,7 @@ async def self_test(root: Path):
         report["error"] = f"{type(exc).__name__}: {exc}"
     finally:
         runtime.stop()
-    report["success"] = len(rows) == 9 and all(row["success"] for row in rows) and "error" not in report
+    report["success"] = len(rows) == 10 and all(row["success"] for row in rows) and "error" not in report
     logs = root / "logs"
     logs.mkdir(exist_ok=True)
     path = logs / "self-test.json"
@@ -85,7 +92,7 @@ def main():
         memory = Memory()
         memory.length = ctypes.sizeof(memory)
         ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(memory))
-        report = dict(os=platform.platform(), cpu=platform.processor(),
+        report = dict(portable_version=PORTABLE_VERSION, os=platform.platform(), cpu=platform.processor(),
             ram_gb=round(memory.total / 2**30, 2), available_ram_gb=round(memory.available / 2**30, 2),
             disk_free_gb=round(shutil.disk_usage(root).free / 2**30, 2),
             runtime_present=(root / "runtime/ollama/ollama.exe").is_file(),
@@ -103,6 +110,7 @@ def main():
     from tkinter import messagebox
     runtime = PortableRuntime(root)
     app = NeuralTextStegoApp()
+    app.title(f"NeuralTextStego — Portable {PORTABLE_VERSION}")
 
     async def start_server():
         settings.ollama_base_url = await runtime.start()
@@ -122,7 +130,7 @@ def main():
     def start():
         app._set_status("Запуск переносимой модели…")
         app._run_async(start_server(), ready)
-    app.after(100, start)
+    start()
     try:
         app.mainloop()
     finally:

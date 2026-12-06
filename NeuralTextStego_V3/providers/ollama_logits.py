@@ -107,6 +107,9 @@ class OllamaLogitsProvider(LogitsProvider):
             # We use the distribution, not the randomly sampled token. A fixed
             # seed also makes empty EOS responses reproducible during decoding.
             body["options"]["seed"] = 0
+            # Losing part of the prefix changes every subsequent codebook.
+            body["truncate"] = False
+            body["shift"] = False
 
         last_err: Exception | None = None
         for attempt in range(1, settings.max_retries + 1):
@@ -120,13 +123,22 @@ class OllamaLogitsProvider(LogitsProvider):
                     ) from exc
 
                 if resp.status_code != 200:
+                    error_text = resp.text.lower()
+                    if any(term in error_text for term in ("context length", "context size", "input length", "input prompt", "too long", "context window")):
+                        raise RuntimeError(
+                            f"Промпт или его продолжение превышают окно контекста Ollama "
+                            f"({settings.ollama_num_ctx} токенов). Сократите исходный контейнер/секрет "
+                            "или увеличьте OLLAMA_NUM_CTX в .env и перезапустите приложение. "
+                            "Обрезка контекста отключена, чтобы не повредить извлечение."
+                        )
                     raise RuntimeError(
                         f"Ollama error {resp.status_code}: {resp.text[:400]}"
                     )
 
                 data = resp.json()
                 result = self._parse_logprobs_payload(data, top_k)
-                if self.raw_continuation and not result and data.get("done_reason") == "stop" and not data.get("response"):
+                empty_generation = not data.get("response") and data.get("done_reason") in {"stop", "length"}
+                if self.raw_continuation and not result and empty_generation:
                     # Ollama can sample EOS and omit its logprobs. Probe a small
                     # fixed sequence of seeds to retrieve actual model scores.
                     for seed in range(1, 8):
@@ -142,14 +154,21 @@ class OllamaLogitsProvider(LogitsProvider):
                     return result
 
                 if self.raw_continuation:
-                    if data.get("done_reason") == "stop" and not data.get("response"):
+                    if data.get("done_reason") in {"stop", "length"} and not data.get("response"):
                         raise RuntimeError(
-                            "Модель завершила продолжение до записи всех битов и не вернула распределение. "
+                            "Модель завершила однотокенный запрос без текста и распределения "
+                            "после повторных попыток. Это не означает отсутствие поддержки logprobs. "
                             "Используйте другой исходный контекст или сократите сообщение."
                         )
+                    logger.warning("Ollama omitted distribution: model={}, done_reason={}, response_chars={}, "
+                                   "prompt_eval_count={}, eval_count={}, logprobs_type={}",
+                                   self.model, data.get("done_reason"), len(data.get("response") or ""),
+                                   data.get("prompt_eval_count"), data.get("eval_count"), type(data.get("logprobs")).__name__)
                     raise LogprobsUnsupportedError(
-                        "Ollama не вернула top_logprobs для продолжения текста. "
-                        "Обновите сервер или выберите модель с поддержкой logprobs."
+                        "Ollama не вернула пригодные top_logprobs в этом ответе "
+                        f"(причина завершения: {data.get('done_reason', 'не указана')}). "
+                        "Без распределения внедрение остановлено. Подробности записаны в журнал; "
+                        "проверьте модель и параметры запроса."
                     )
 
                 # Fallback: /api/chat с logprobs

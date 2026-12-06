@@ -30,7 +30,7 @@ class Settings(BaseSettings):
     groq_model: str = "openai/gpt-oss-20b"
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "qwen2.5:3b"
-    ollama_num_ctx: int = 2048
+    ollama_num_ctx: int = 8192
     ollama_raw_continuation: bool = True
     ollama_stabilize_context: bool = True
 
