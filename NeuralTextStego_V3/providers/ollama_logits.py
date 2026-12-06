@@ -8,7 +8,7 @@ import httpx
 from loguru import logger
 
 from config import settings
-from providers.base import LogitsProvider, TokenCandidate
+from providers.base import LogitsProvider, TokenCandidate, LogprobsUnsupportedError
 
 
 class OllamaLogitsProvider(LogitsProvider):
@@ -18,6 +18,7 @@ class OllamaLogitsProvider(LogitsProvider):
         self.model = model or settings.ollama_model
         self.base_url = (base_url or settings.ollama_base_url).rstrip("/")
         self.raw_continuation = settings.ollama_raw_continuation
+        self.stabilize_context = settings.ollama_stabilize_context
         self._client: httpx.AsyncClient | None = None
 
     async def _ensure(self) -> httpx.AsyncClient:
@@ -33,6 +34,15 @@ class OllamaLogitsProvider(LogitsProvider):
         response = await client.get("/api/tags")
         response.raise_for_status()
         return sorted({item["name"] for item in response.json()["models"]})
+
+    async def _distribution_request(self, client: httpx.AsyncClient, body: dict[str, Any]) -> httpx.Response:
+        response = await client.post("/api/generate", json=body)
+        if self.raw_continuation and self.stabilize_context and response.status_code == 200:
+            # Full prompt evaluation and cached one-token evaluation can produce
+            # different scores. Score the same prompt again after warming its KV
+            # context; use only this second native response for the codebook.
+            response = await client.post("/api/generate", json=body)
+        return response
 
     def _parse_logprobs_payload(self, data: dict[str, Any], top_k: int) -> list[TokenCandidate]:
         """Разбор ответа Ollama (generate/chat) с logprobs."""
@@ -102,7 +112,7 @@ class OllamaLogitsProvider(LogitsProvider):
         for attempt in range(1, settings.max_retries + 1):
             try:
                 try:
-                    resp = await client.post("/api/generate", json=body)
+                    resp = await self._distribution_request(client, body)
                 except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
                     raise RuntimeError(
                         f"Не удалось подключиться к Ollama ({self.base_url}). "
@@ -121,7 +131,7 @@ class OllamaLogitsProvider(LogitsProvider):
                     # fixed sequence of seeds to retrieve actual model scores.
                     for seed in range(1, 8):
                         body["options"]["seed"] = seed
-                        retry = await client.post("/api/generate", json=body)
+                        retry = await self._distribution_request(client, body)
                         if retry.status_code != 200:
                             raise RuntimeError(f"Ollama error {retry.status_code}: {retry.text[:400]}")
                         data = retry.json()
@@ -137,7 +147,7 @@ class OllamaLogitsProvider(LogitsProvider):
                             "Модель завершила продолжение до записи всех битов и не вернула распределение. "
                             "Используйте другой исходный контекст или сократите сообщение."
                         )
-                    raise RuntimeError(
+                    raise LogprobsUnsupportedError(
                         "Ollama не вернула top_logprobs для продолжения текста. "
                         "Обновите сервер или выберите модель с поддержкой logprobs."
                     )

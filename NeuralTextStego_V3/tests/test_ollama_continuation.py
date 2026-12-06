@@ -35,7 +35,7 @@ async def test_raw_distribution_requires_real_logprobs():
     provider._client.post.return_value = httpx.Response(200, json={"response": "text"})
     with pytest.raises(RuntimeError, match="top_logprobs"):
         await provider.next_token_distribution("Prompt")
-    assert provider._client.post.await_count == 1
+    assert provider._client.post.await_count == 2
     await provider.close()
 
 
@@ -48,14 +48,14 @@ async def test_empty_eos_probes_reproducible_seeds_with_native_scores():
 
     async def respond(path, *, json):
         seeds.append(json["options"]["seed"])
-        if len(seeds) == 1:
+        if json["options"]["seed"] == 0:
             return httpx.Response(200, json={"done_reason": "stop", "response": ""})
         return httpx.Response(200, json={"logprobs": [{"top_logprobs": [
             {"token": " a", "logprob": -1}, {"token": " b", "logprob": -2}]}]})
 
     provider._client.post.side_effect = respond
     result = await provider.next_token_distribution("Prompt")
-    assert seeds == [0, 1]
+    assert seeds == [0, 0, 1, 1]
     assert [c.logprob for c in result] == [-1, -2]
     await provider.close()
 
@@ -68,14 +68,46 @@ async def test_permanent_eos_is_bounded_and_actionable():
     provider._client.post.return_value = httpx.Response(200, json={"done_reason": "stop", "response": ""})
     with pytest.raises(RuntimeError, match="другой исходный контекст"):
         await provider.next_token_distribution("Prompt")
-    assert provider._client.post.await_count == 8
+    assert provider._client.post.await_count == 16
     await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_context_warmup_uses_second_distribution_not_first():
+    provider = OllamaLogitsProvider()
+    provider.raw_continuation = True
+    provider.stabilize_context = True
+    provider._client = AsyncMock()
+    def response(tokens):
+        return httpx.Response(200, json={"logprobs": [{"top_logprobs": [
+            {"token": t, "logprob": -i - 1} for i, t in enumerate(tokens)]}]})
+    provider._client.post.side_effect = [response([" cold", " other"]), response([" warm", " stable"])]
+    result = await provider.next_token_distribution("Prompt")
+    assert [item.token for item in result] == [" warm", " stable"]
+    assert provider._client.post.await_count == 2
+    await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_unstabilized_text_retry_restores_context_setting():
+    method = create_method("neural_sampling", logits_provider="ollama")
+    method._provider.stabilize_context = True
+    states = []
+    async def decode(**kwargs):
+        states.append(method._provider.stabilize_context)
+        return MethodResult(success=not method._provider.stabilize_context, secret="Hi")
+    method._codec.extract = AsyncMock(side_effect=decode)
+    result = await method.extract(stego_text="old text", use_marker=False)
+    assert result.success and result.details["legacy_unstabilized_context"]
+    assert states == [True, False] and method._provider.stabilize_context is True
+    await method.close()
 
 
 @pytest.mark.asyncio
 async def test_legacy_extraction_restores_provider_mode():
     method = create_method("neural_rank", logits_provider="ollama")
     method._provider.raw_continuation = True
+    method._provider.stabilize_context = False
     modes = []
 
     async def decode(**kwargs):

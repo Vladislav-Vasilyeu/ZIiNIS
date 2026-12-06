@@ -365,7 +365,7 @@ class NeuralGenerativeCodec:
                 return MethodResult(
                     success=False,
                     message=(
-                        "Не удалось сопоставить токен при извлечении без маркера. "
+                        f"Не удалось сопоставить токен на шаге {steps + 1} извлечения без маркера. "
                         "Нужен тот же промпт и та же модель, что при внедрении."
                     ),
                     bits_extracted=len(got_bits),

@@ -228,3 +228,37 @@ def test_invalid_experiment_count_does_not_launch(app, monkeypatch, value):
     app.exp_runs.insert(0, value)
     app._start_experiments()
     runner.assert_not_called()
+
+
+def test_model_badges_never_leak_into_api_ids_or_saved_state(app):
+    from providers.capabilities import ModelCapability
+    app.provider_var.set("Ollama")
+    app.model_catalogs["ollama"] = ["model-one", "model-two"]
+    app.model_capabilities["ollama"] = {
+        "model-one": ModelCapability("yes"), "model-two": ModelCapability("no")}
+    app._show_provider_model()
+    labels = app.model_menu.cget("values")
+    one = next(value for value in labels if value.startswith("model-one "))
+    assert "logprobs: да" in one
+    app.model_menu.set(one)
+    app._model_changed()
+    assert app._selected_model() == "model-one"
+    assert app._ui_state["models"]["ollama"] == "model-one"
+    app.model_menu.set("manually-entered-model")
+    app._model_changed()
+    assert app._selected_model() == "manually-entered-model"
+
+
+def test_refresh_models_loads_and_displays_all_capability_results(app, monkeypatch):
+    from providers.capabilities import ModelCapability
+    from unittest.mock import AsyncMock
+    provider = Mock(model="qwen2.5:3b", list_models=AsyncMock(return_value=["a", "b"]), close=AsyncMock())
+    monkeypatch.setattr("ui.app.create_logits_provider", lambda *a, **k: provider)
+    monkeypatch.setattr("ui.app.probe_catalog", AsyncMock(return_value={
+        "a": ModelCapability("yes"), "b": ModelCapability("unknown", "timeout")}))
+    app._refresh_models()
+    wait_for(app, lambda: not app._busy)
+    labels = app.model_menu.cget("values")
+    assert any(value.startswith("a ") and "logprobs: да" in value for value in labels)
+    assert any(value.startswith("b ") and "не проверено" in value for value in labels)
+    provider.close.assert_awaited_once()

@@ -47,10 +47,12 @@ class _NeuralBase(StegoMethod):
             if not result.details["roundtrip_verified"]:
                 result.success = False
                 result.details["verification_error"] = verified.message
+                reason = verified.message if not verified.success else "Извлечённое сообщение отличается от исходного."
                 result.message = (
-                    "Контрольное извлечение не подтвердило сообщение. "
-                    "Распределения модели оказались несовместимыми при повторном запросе. "
-                    "Повторите операцию или выберите другой контекст/модель."
+                    "Контрольное извлечение не подтвердило сообщение.\n"
+                    f"Причина: {reason}\n"
+                    "Результат не подтверждён. Возможны различия распределений модели или границ токенов. "
+                    "Повторите операцию; проверьте повторяемость модели или выберите другой контекст/модель."
                 )
         result.elapsed_sec = time.perf_counter() - started
         return result
@@ -58,6 +60,19 @@ class _NeuralBase(StegoMethod):
     async def extract(self, **kwargs: Any) -> MethodResult:
         result = await self._extract_with_current_provider(**kwargs)
         cancelled = kwargs.get("cancel_event")
+        if (
+            not result.success and isinstance(self._provider, OllamaLogitsProvider)
+            and self._provider.raw_continuation and self._provider.stabilize_context
+            and not (cancelled and cancelled.is_set())
+        ):
+            self._provider.stabilize_context = False
+            try:
+                previous = await self._extract_with_current_provider(**kwargs)
+                if previous.success:
+                    previous.details["legacy_unstabilized_context"] = True
+                    return previous
+            finally:
+                self._provider.stabilize_context = True
         if (
             not result.success
             and isinstance(self._provider, OllamaLogitsProvider)

@@ -16,6 +16,7 @@ import customtkinter as ctk
 from config import settings
 from methods.registry import METHOD_LABELS, NEURAL_KINDS, create_method
 from providers.factory import LOGITS_PROVIDERS, create_logits_provider
+from providers.capabilities import ModelCapability, known_capability, probe_catalog, probe_model
 from utils.cover_generator import generate_cover_for_secret_async, generate_cover_local
 from utils.file_handlers import load_text, save_text
 from utils.experiment_results import write_experiment_csv
@@ -124,6 +125,8 @@ class NeuralTextStegoApp(ctk.CTk):
 
         self.provider_var = ctk.StringVar(value=LOGITS_PROVIDERS[self._ui_state["provider"]])
         self.model_catalogs: dict[str, list[str]] = {}
+        self.model_capabilities: dict[str, dict[str, ModelCapability]] = {}
+        self.model_display_ids: dict[str, str] = {}
         ctk.CTkLabel(header, text="Провайдер", text_color=MUTED).grid(
             row=0, column=1, rowspan=2, padx=(8, 4)
         )
@@ -138,15 +141,21 @@ class NeuralTextStegoApp(ctk.CTk):
             row=0, column=3, rowspan=2, padx=(0, 4)
         )
         self.model_menu = ctk.CTkComboBox(
-            header, width=180, command=lambda _: self._save_ui_state(),
+            header, width=180, command=lambda _: self._model_changed(),
         )
         self.model_menu.grid(row=0, column=4, rowspan=2, padx=4)
-        self.model_menu.bind("<Return>", lambda _: self._save_ui_state())
-        self.model_menu.bind("<FocusOut>", lambda _: self._save_ui_state())
+        self.model_menu.bind("<Return>", lambda _: self._model_changed())
+        self.model_menu.bind("<FocusOut>", lambda _: self._model_changed())
         self.btn_models = ctk.CTkButton(
             header, text="Загрузить модели", width=128, command=self._refresh_models,
         )
         self.btn_models.grid(row=0, column=5, rowspan=2, padx=(4, 16))
+        self.capability_status = ctk.CTkLabel(header, text="", text_color=MUTED,
+            anchor="w", justify="left", wraplength=950)
+        self.capability_status.grid(row=2, column=0, columnspan=5, sticky="ew", padx=20, pady=(0, 8))
+        self.btn_capability = ctk.CTkButton(header, text="Проверить повтор", width=128,
+            command=self._check_model_repeatability)
+        self.btn_capability.grid(row=2, column=5, padx=(4, 16), pady=(0, 8))
         self._show_provider_model()
 
         self.tabview = ctk.CTkTabview(
@@ -459,17 +468,55 @@ class NeuralTextStegoApp(ctk.CTk):
         return PROVIDER_BY_LABEL[self.provider_var.get()]
 
     def _selected_model(self) -> str | None:
-        return self.model_menu.get().strip() or None
+        value = self.model_menu.get().strip()
+        return self.model_display_ids.get(value, value) or None
 
     def _show_provider_model(self) -> None:
         provider = self._selected_provider()
         default = create_logits_provider(provider).model
         saved = self._ui_state["models"].get(provider)
         model = saved if isinstance(saved, str) and saved else default
-        self.model_menu.configure(values=list(dict.fromkeys(
-            [default, model, *self.model_catalogs.get(provider, [])]
-        )))
-        self.model_menu.set(model)
+        models = list(dict.fromkeys([default, model, *self.model_catalogs.get(provider, [])]))
+        capabilities = self.model_capabilities.get(provider, {})
+        self.model_display_ids = {
+            f"{item}  [logprobs: {capabilities.get(item, known_capability(provider)).label}]": item
+            for item in models
+        }
+        self.model_menu.configure(values=list(self.model_display_ids))
+        self.model_menu.set(next(label for label, item in self.model_display_ids.items() if item == model))
+        self._update_capability_status()
+
+    def _model_changed(self) -> None:
+        self._save_ui_state()
+        self._update_capability_status()
+
+    def _update_capability_status(self) -> None:
+        provider, model = self._selected_provider(), self._selected_model()
+        capability = self.model_capabilities.get(provider, {}).get(model, known_capability(provider))
+        self.capability_status.configure(text=capability.describe(),
+            text_color=DANGER if capability.status == "no" or capability.repeatable is False else MUTED)
+
+    def _check_model_repeatability(self) -> None:
+        if self._busy:
+            return
+        provider, model = self._selected_provider(), self._selected_model()
+        if not model:
+            messagebox.showwarning("Модель", "Выберите модель или введите её ID")
+            return
+        self._set_status("Проверка logprobs и повторяемости выбранной модели…")
+
+        def done(capability, error):
+            if error:
+                self._set_status("Проверка модели не выполнена")
+                messagebox.showerror("Проверка модели", str(error))
+                return
+            self.model_capabilities.setdefault(provider, {})[model] = capability
+            if self._selected_provider() == provider:
+                self._save_ui_state()
+                self._show_provider_model()
+            self._set_status(f"{model}: {capability.describe()}")
+
+        self._run_async(probe_model(provider, model, repeat=True), done)
 
     def _change_provider(self, _: str) -> None:
         previous = self._ui_state["provider"]
@@ -488,7 +535,11 @@ class NeuralTextStegoApp(ctk.CTk):
         async def task():
             provider = create_logits_provider(provider_name)
             try:
-                return await provider.list_models()
+                models = await provider.list_models()
+                def progress(done, total):
+                    self._post_ui(lambda: self._set_status(f"Проверка logprobs {label}: {done}/{total}"))
+                capabilities = await probe_catalog(provider_name, models, progress=progress)
+                return models, capabilities
             finally:
                 await provider.close()
 
@@ -498,7 +549,9 @@ class NeuralTextStegoApp(ctk.CTk):
                 self._set_status(f"Ошибка загрузки моделей {label}")
                 messagebox.showerror("Ошибка загрузки моделей", str(error))
                 return
+            models, capabilities = models
             self.model_catalogs[provider_name] = models
+            self.model_capabilities[provider_name] = capabilities
             if self._selected_provider() == provider_name:
                 self._save_ui_state()
                 self._show_provider_model()
@@ -548,6 +601,7 @@ class NeuralTextStegoApp(ctk.CTk):
             self.provider_var.set(LOGITS_PROVIDERS[self._last_embed["provider"]])
             self._show_provider_model()
             self.model_menu.set(self._last_embed["model"] or "")
+            self._update_capability_status()
         prompt = self._last_embed["prompt"] if self._last_embed else self._box_text(self.cover_text)
         self.extract_prompt.delete(0, tk.END)
         self.extract_prompt.insert(0, prompt)
@@ -660,7 +714,7 @@ class NeuralTextStegoApp(ctk.CTk):
         self.btn_cancel_embed.configure(state="normal")
         self.btn_cancel_extract.configure(state="normal")
         self.btn_cancel.configure(state="normal")
-        for button in (self.btn_embed, self.btn_extract, self.btn_exp, self.btn_generate, self.btn_models):
+        for button in (self.btn_embed, self.btn_extract, self.btn_exp, self.btn_generate, self.btn_models, self.btn_capability):
             button.configure(state="disabled")
         original_done = on_done
 
@@ -673,7 +727,7 @@ class NeuralTextStegoApp(ctk.CTk):
             if error:
                 self._set_status(str(error))
                 self._set_progress(0)
-            for button in (self.btn_embed, self.btn_extract, self.btn_exp, self.btn_generate, self.btn_models):
+            for button in (self.btn_embed, self.btn_extract, self.btn_exp, self.btn_generate, self.btn_models, self.btn_capability):
                 button.configure(state="normal")
             original_done(result, error)
 

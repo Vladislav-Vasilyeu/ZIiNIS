@@ -6,6 +6,10 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
 
+class LogprobsUnsupportedError(RuntimeError):
+    """The endpoint explicitly rejects or omits token log probabilities."""
+
+
 @dataclass
 class TokenCandidate:
     token: str

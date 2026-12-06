@@ -8,7 +8,7 @@ from typing import Any
 import httpx
 
 from config import settings
-from providers.base import LogitsProvider, TokenCandidate
+from providers.base import LogitsProvider, TokenCandidate, LogprobsUnsupportedError
 
 
 class OpenAICompatibleProvider(LogitsProvider):
@@ -89,7 +89,7 @@ class OpenAICompatibleProvider(LogitsProvider):
             data = {}
         if not response.is_success:
             error = data.get("error")
-            if options.get("logprobs") and isinstance(error, dict) and error.get("code") == "unsupported_feature":
+            if options.get("logprobs") and isinstance(error, dict) and error.get("code") in {"unsupported_feature", "unsupported_parameter"}:
                 raise self._missing_logprobs()
             raise self._http_error(response.status_code)
         choices = data.get("choices")
@@ -97,8 +97,8 @@ class OpenAICompatibleProvider(LogitsProvider):
             raise RuntimeError(f"{self.label} вернул ответ без choices.")
         return choices[0]
 
-    def _missing_logprobs(self) -> RuntimeError:
-        return RuntimeError(
+    def _missing_logprobs(self) -> LogprobsUnsupportedError:
+        return LogprobsUnsupportedError(
             f"{self.label} не вернул top_logprobs для модели {self.model}. "
             "Для нейросетевого метода выберите модель с поддержкой logprobs или Ollama."
         )

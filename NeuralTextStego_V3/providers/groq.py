@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from providers.base import TokenCandidate
+from providers.base import TokenCandidate, LogprobsUnsupportedError
 from providers.openai_compatible import OpenAICompatibleProvider
 
 
@@ -22,7 +22,7 @@ class GroqProvider(OpenAICompatibleProvider):
     async def next_token_distribution(
         self, prompt: str, *, top_k: int = 20, temperature: float = 1.0,
     ) -> list[TokenCandidate]:
-        raise RuntimeError(
+        raise LogprobsUnsupportedError(
             "Groq пока не поддерживает logprobs и top_logprobs. "
             "Groq доступен для генерации контейнера. "
             "Для нейросетевого внедрения и извлечения выберите Ollama "
