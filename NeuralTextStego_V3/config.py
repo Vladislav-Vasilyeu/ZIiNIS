@@ -3,15 +3,18 @@
 """
 
 from pathlib import Path
+import sys
 from typing import Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+APP_ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=(Path(__file__).resolve().with_name(".env"), ".env"),
+        env_file=(APP_ROOT / ".env",),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -27,8 +30,9 @@ class Settings(BaseSettings):
     groq_model: str = "openai/gpt-oss-20b"
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "qwen2.5:3b"
-    ollama_num_ctx: int = 2048
+    ollama_num_ctx: int = 8192
     ollama_raw_continuation: bool = True
+    ollama_stabilize_context: bool = True
 
     # --- Метод по умолчанию ---
     default_method: Literal[
@@ -68,7 +72,7 @@ class Settings(BaseSettings):
     log_file: Path = Path("logs/neuraltextstego.log")
 
     # --- Пути ---
-    project_root: Path = Path(__file__).resolve().parent
+    project_root: Path = APP_ROOT
     data_dir: Path = project_root / "data"
     experiments_dir: Path = project_root / "experiments" / "results"
 

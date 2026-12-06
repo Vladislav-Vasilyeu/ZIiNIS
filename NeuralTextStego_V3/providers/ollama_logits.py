@@ -8,7 +8,7 @@ import httpx
 from loguru import logger
 
 from config import settings
-from providers.base import LogitsProvider, TokenCandidate
+from providers.base import LogitsProvider, TokenCandidate, LogprobsUnsupportedError
 
 
 class OllamaLogitsProvider(LogitsProvider):
@@ -18,6 +18,7 @@ class OllamaLogitsProvider(LogitsProvider):
         self.model = model or settings.ollama_model
         self.base_url = (base_url or settings.ollama_base_url).rstrip("/")
         self.raw_continuation = settings.ollama_raw_continuation
+        self.stabilize_context = settings.ollama_stabilize_context
         self._client: httpx.AsyncClient | None = None
 
     async def _ensure(self) -> httpx.AsyncClient:
@@ -33,6 +34,15 @@ class OllamaLogitsProvider(LogitsProvider):
         response = await client.get("/api/tags")
         response.raise_for_status()
         return sorted({item["name"] for item in response.json()["models"]})
+
+    async def _distribution_request(self, client: httpx.AsyncClient, body: dict[str, Any]) -> httpx.Response:
+        response = await client.post("/api/generate", json=body)
+        if self.raw_continuation and self.stabilize_context and response.status_code == 200:
+            # Full prompt evaluation and cached one-token evaluation can produce
+            # different scores. Score the same prompt again after warming its KV
+            # context; use only this second native response for the codebook.
+            response = await client.post("/api/generate", json=body)
+        return response
 
     def _parse_logprobs_payload(self, data: dict[str, Any], top_k: int) -> list[TokenCandidate]:
         """Разбор ответа Ollama (generate/chat) с logprobs."""
@@ -93,12 +103,19 @@ class OllamaLogitsProvider(LogitsProvider):
                 "num_ctx": settings.ollama_num_ctx,
             },
         }
+        if self.raw_continuation:
+            # We use the distribution, not the randomly sampled token. A fixed
+            # seed also makes empty EOS responses reproducible during decoding.
+            body["options"]["seed"] = 0
+            # Losing part of the prefix changes every subsequent codebook.
+            body["truncate"] = False
+            body["shift"] = False
 
         last_err: Exception | None = None
         for attempt in range(1, settings.max_retries + 1):
             try:
                 try:
-                    resp = await client.post("/api/generate", json=body)
+                    resp = await self._distribution_request(client, body)
                 except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
                     raise RuntimeError(
                         f"Не удалось подключиться к Ollama ({self.base_url}). "
@@ -106,19 +123,52 @@ class OllamaLogitsProvider(LogitsProvider):
                     ) from exc
 
                 if resp.status_code != 200:
+                    error_text = resp.text.lower()
+                    if any(term in error_text for term in ("context length", "context size", "input length", "input prompt", "too long", "context window")):
+                        raise RuntimeError(
+                            f"Промпт или его продолжение превышают окно контекста Ollama "
+                            f"({settings.ollama_num_ctx} токенов). Сократите исходный контейнер/секрет "
+                            "или увеличьте OLLAMA_NUM_CTX в .env и перезапустите приложение. "
+                            "Обрезка контекста отключена, чтобы не повредить извлечение."
+                        )
                     raise RuntimeError(
                         f"Ollama error {resp.status_code}: {resp.text[:400]}"
                     )
 
                 data = resp.json()
                 result = self._parse_logprobs_payload(data, top_k)
-                if len(result) >= 2:
+                empty_generation = not data.get("response") and data.get("done_reason") in {"stop", "length"}
+                if self.raw_continuation and not result and empty_generation:
+                    # Ollama can sample EOS and omit its logprobs. Probe a small
+                    # fixed sequence of seeds to retrieve actual model scores.
+                    for seed in range(1, 8):
+                        body["options"]["seed"] = seed
+                        retry = await self._distribution_request(client, body)
+                        if retry.status_code != 200:
+                            raise RuntimeError(f"Ollama error {retry.status_code}: {retry.text[:400]}")
+                        data = retry.json()
+                        result = self._parse_logprobs_payload(data, top_k)
+                        if result:
+                            break
+                if result and (self.raw_continuation or len(result) >= 2):
                     return result
 
                 if self.raw_continuation:
-                    raise RuntimeError(
-                        "Ollama не вернула top_logprobs для продолжения текста. "
-                        "Обновите сервер или выберите модель с поддержкой logprobs."
+                    if data.get("done_reason") in {"stop", "length"} and not data.get("response"):
+                        raise RuntimeError(
+                            "Модель завершила однотокенный запрос без текста и распределения "
+                            "после повторных попыток. Это не означает отсутствие поддержки logprobs. "
+                            "Используйте другой исходный контекст или сократите сообщение."
+                        )
+                    logger.warning("Ollama omitted distribution: model={}, done_reason={}, response_chars={}, "
+                                   "prompt_eval_count={}, eval_count={}, logprobs_type={}",
+                                   self.model, data.get("done_reason"), len(data.get("response") or ""),
+                                   data.get("prompt_eval_count"), data.get("eval_count"), type(data.get("logprobs")).__name__)
+                    raise LogprobsUnsupportedError(
+                        "Ollama не вернула пригодные top_logprobs в этом ответе "
+                        f"(причина завершения: {data.get('done_reason', 'не указана')}). "
+                        "Без распределения внедрение остановлено. Подробности записаны в журнал; "
+                        "проверьте модель и параметры запроса."
                     )
 
                 # Fallback: /api/chat с logprobs

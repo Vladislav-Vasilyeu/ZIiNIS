@@ -17,14 +17,15 @@ def setup_logger() -> None:
     logger.remove()
 
     # Консоль
-    logger.add(
-        sys.stderr,
-        level=settings.log_level,
-        format="<green>{time:HH:mm:ss}</green> | <level>{level: <8}</level> | <cyan>{name}</cyan> - <level>{message}</level>",
-    )
+    if sys.stderr is not None:
+        logger.add(
+            sys.stderr,
+            level=settings.log_level,
+            format="<green>{time:HH:mm:ss}</green> | <level>{level: <8}</level> | <cyan>{name}</cyan> - <level>{message}</level>",
+        )
 
     # Файл
-    log_path = settings.log_file
+    log_path = settings.project_root / settings.log_file
     log_path.parent.mkdir(parents=True, exist_ok=True)
     logger.add(
         log_path,
