@@ -40,3 +40,8 @@ logs/
 /*.docx
 /*.pdf
 /*.rtf
+
+# Temporary Word locks and local test cache
+~$*
+.pytest_cache/
+**/.pytest_cache/
